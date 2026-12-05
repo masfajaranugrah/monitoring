@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 
@@ -23,23 +24,26 @@ func GetDashboardStats(c *gin.Context) {
 	var activeVPNs, totalVPNs int
 	var avgLatency sql.NullInt64
 
-	// Optimized: subquery terpisah untuk total dan active VPN agar tidak
-	// terjadi error "subquery has more than one column".
+	// Semua agregat dihitung dari tabel yang kecil (customers/VPN), bukan dari
+	// ping_results yang bisa berisi jutaan baris. Versi lama memakai
+	// DISTINCT ON (customer_id) ... ORDER BY pinged_at DESC di ping_results;
+	// pada data produksi query itu melebihi timeout 5 detik sehingga endpoint
+	// selalu 500. Kolom customers.latency_ms sudah menyimpan hasil ping terakhir
+	// per pelanggan, jadi nilainya setara dan jauh lebih cepat.
 	err := database.Pool.QueryRow(ctx, `
 		SELECT
-		  (SELECT COUNT(*) FROM customers),
-		  (SELECT COUNT(*) FROM customers WHERE status = 'ONLINE'),
-		  (SELECT COUNT(*) FROM customers WHERE status = 'OFFLINE'),
-		  (SELECT COUNT(*) FROM customers WHERE status = 'WARNING'),
+		  COUNT(*)::bigint,
+		  COUNT(*) FILTER (WHERE status = 'ONLINE')::bigint,
+		  COUNT(*) FILTER (WHERE status = 'OFFLINE')::bigint,
+		  COUNT(*) FILTER (WHERE status = 'WARNING')::bigint,
 		  (SELECT COUNT(*) FILTER (WHERE status IN ('CONNECTED','DISCONNECTED') AND is_active = true) FROM vpn_connections),
 		  (SELECT COUNT(*) FROM vpn_connections),
-		  (SELECT ROUND(AVG(latency_ms)) FROM
-		     (SELECT DISTINCT ON (customer_id) latency_ms FROM ping_results
-		      WHERE status = 'ONLINE' ORDER BY customer_id, pinged_at DESC) t
-		     WHERE latency_ms IS NOT NULL)`).
+		  ROUND(AVG(latency_ms) FILTER (WHERE status = 'ONLINE'))::bigint
+		FROM customers`).
 		Scan(&stats.total, &stats.online, &stats.offlinelist, &stats.warning,
 			&activeVPNs, &totalVPNs, &avgLatency)
 	if err != nil {
+		log.Printf("[dashboard] GetDashboardStats query failed: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load dashboard stats"})
 		return
 	}

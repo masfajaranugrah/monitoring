@@ -227,21 +227,23 @@ func (s *Store) GetDashboardStats(ctx context.Context) (map[string]interface{}, 
 		AvgLatency     sql.NullInt64
 	}
 
+	// Hitung dari customers/vpn_connections saja. Jangan scan ping_results di
+	// sini: tabel histori bisa berisi jutaan baris dan query DISTINCT ON lama
+	// memakan >5 detik pada data produksi (menyebabkan endpoint 500).
 	err := database.Pool.QueryRow(ctx, `
 		SELECT
-		  (SELECT COUNT(*) FROM customers),
-		  (SELECT COUNT(*) FROM customers WHERE status = 'ONLINE'),
-		  (SELECT COUNT(*) FROM customers WHERE status = 'OFFLINE'),
-		  (SELECT COUNT(*) FROM customers WHERE status = 'WARNING'),
+		  COUNT(*)::bigint,
+		  COUNT(*) FILTER (WHERE status = 'ONLINE')::bigint,
+		  COUNT(*) FILTER (WHERE status = 'OFFLINE')::bigint,
+		  COUNT(*) FILTER (WHERE status = 'WARNING')::bigint,
 		  (SELECT COUNT(*) FILTER (WHERE status IN ('CONNECTED','DISCONNECTED') AND is_active = true) FROM vpn_connections),
 		  (SELECT COUNT(*) FROM vpn_connections),
-		  (SELECT ROUND(AVG(latency_ms)) FROM
-		     (SELECT DISTINCT ON (customer_id) latency_ms FROM ping_results
-		      WHERE status = 'ONLINE' ORDER BY customer_id, pinged_at DESC) t
-		     WHERE latency_ms IS NOT NULL)`).
+		  ROUND(AVG(latency_ms) FILTER (WHERE status = 'ONLINE'))::bigint
+		FROM customers`).
 		Scan(&stats.TotalCustomers, &stats.OnlineCount, &stats.OfflineCount,
 			&stats.WarningCount, &stats.ActiveVPNs, &stats.TotalVPNs, &stats.AvgLatency)
 	if err != nil {
+		log.Printf("[store] GetDashboardStats query failed: %v", err)
 		return nil, err
 	}
 
