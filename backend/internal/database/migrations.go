@@ -77,9 +77,9 @@ CREATE TABLE IF NOT EXISTS customers (
   icon VARCHAR(30) NOT NULL DEFAULT 'dot',
   description TEXT DEFAULT '',
   monitoring_enabled BOOLEAN NOT NULL DEFAULT true,
-  ping_interval INTEGER NOT NULL DEFAULT 300,
+  ping_interval INTEGER NOT NULL DEFAULT 600,
   timeout_ms INTEGER NOT NULL DEFAULT 1000,
-  retry_count INTEGER NOT NULL DEFAULT 2,
+  retry_count INTEGER NOT NULL DEFAULT 1,
   status customer_status NOT NULL DEFAULT 'OFFLINE',
   latency_ms INTEGER,
   last_check TIMESTAMPTZ,
@@ -100,10 +100,12 @@ CREATE INDEX IF NOT EXISTS idx_customers_code ON customers(customer_code);
 -- Upgrade existing installations: add icon column if missing
 ALTER TABLE customers ADD COLUMN IF NOT EXISTS icon VARCHAR(30) NOT NULL DEFAULT 'dot';
 
--- Default interval ping 5 menit agar aman & ramah untuk perangkat pelanggan
--- (rate rata-rata ~10 ping/detik untuk 3.000 IP). Timeout 1 detik.
-ALTER TABLE customers ALTER COLUMN ping_interval SET DEFAULT 300;
+-- Default interval ping 10 menit agar hemat bandwidth & ramah perangkat pelanggan
+-- (rate ~100 ping/detik untuk 6.000 IP). Timeout 1 detik. retry_count 1 berarti
+-- OFFLINE terdeteksi setelah 2 kali gagal berturut-turut (~20 menit).
+ALTER TABLE customers ALTER COLUMN ping_interval SET DEFAULT 600;
 ALTER TABLE customers ALTER COLUMN timeout_ms SET DEFAULT 1000;
+ALTER TABLE customers ALTER COLUMN retry_count SET DEFAULT 1;
 
 -- Kredensial akses perangkat (modern ONT/ONU ZTE) per pelanggan. Password
 -- disimpan terenkripsi AES-256-GCM (lihat internal/crypto). Kosong berarti

@@ -31,6 +31,18 @@ func (m *mockStorer) UpdateVPNStatus(ctx context.Context, vpnID int64, status st
 	return nil
 }
 
+func (m *mockStorer) GetDashboardStats(ctx context.Context) (map[string]interface{}, error) {
+	return map[string]interface{}{
+		"total_customers":  int64(0),
+		"online_count":     int64(0),
+		"offline_count":    int64(0),
+		"warning_count":    int64(0),
+		"active_vpns":      0,
+		"total_vpns":       0,
+		"avg_latency":      nil,
+	}, nil
+}
+
 // MockHub untuk testing
 type mockHub struct{}
 

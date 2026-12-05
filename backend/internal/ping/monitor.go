@@ -674,7 +674,19 @@ func (m *MonitorEngine) statsReporter(ctx context.Context) {
 			return
 		case <-ticker.C:
 			m.logStats()
+			m.broadcastStats()
 		}
+	}
+}
+
+func (m *MonitorEngine) broadcastStats() {
+	stats, err := m.DB.GetDashboardStats(context.Background())
+	if err != nil {
+		log.Printf("[monitor] broadcast stats failed: %v", err)
+		return
+	}
+	if m.Hub != nil {
+		m.Hub.BroadcastStats(stats)
 	}
 }
 

@@ -3,6 +3,7 @@ import { ref, computed, onMounted, watch, onUnmounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import api from '../api'
 import MapView from '../components/MapView.vue'
+import StatsCards from '../components/StatsCards.vue'
 import { useMonitorStore } from '../stores/monitor'
 import { useAreaSearch } from '../composables/useAreaSearch'
 import { CUSTOMER_ICONS, customerIconSvg, statusColor } from '../services/customerIcons'
@@ -226,9 +227,9 @@ async function saveCustomer() {
       latitude: draft.value.lat,
       longitude: draft.value.lng,
       monitoring_enabled: true,
-      ping_interval: 300,
+      ping_interval: 600,
       timeout_ms: 1000,
-      retry_count: 2
+      retry_count: 1
     })
     showAddModal.value = false
     draft.value = null
@@ -243,7 +244,12 @@ async function saveCustomer() {
 
 function applyRealtime() {
   const ev = monitor.lastEvent
-  if (!ev || ev.event !== 'customer:update') return
+  if (!ev) return
+  if (ev.event === 'stats:update') {
+    monitor.setStats(ev.data || {})
+    return
+  }
+  if (ev.event !== 'customer:update') return
   const { customer_id, status, latency_ms, last_check } = ev.data || {}
   const target = customers.value.find((c) => c.id === customer_id)
   if (!target) return
@@ -403,6 +409,7 @@ onUnmounted(() => {
 
 <template>
   <div class="dashboard">
+    <StatsCards />
     <div class="dashboard__controls">
       <div class="dash-search-wrap">
         <div class="search">

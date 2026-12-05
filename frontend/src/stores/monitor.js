@@ -9,7 +9,8 @@ export const useMonitorStore = defineStore('monitor', {
       offline_count: 0,
       warning_count: 0,
       active_vpns: 0,
-      total_vpns: 0
+      total_vpns: 0,
+      avg_latency: null
     },
     vpns: [],
     connected: false,
@@ -23,6 +24,9 @@ export const useMonitorStore = defineStore('monitor', {
       } catch (e) {
         console.error('stats fetch failed', e)
       }
+    },
+    setStats(stats) {
+      this.stats = { ...this.stats, ...stats }
     },
     async fetchVPNs() {
       try {

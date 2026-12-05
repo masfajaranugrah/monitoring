@@ -27,6 +27,7 @@ type Storer interface {
 	LoadMonitorData(ctx context.Context) ([]CustomerJob, error)
 	ApplyPingOutcome(ctx context.Context, o PingAttempt) (*PingOutcome, error)
 	UpdateVPNStatus(ctx context.Context, vpnID int64, status string, latencyMs *int) error
+	GetDashboardStats(ctx context.Context) (map[string]interface{}, error)
 }
 
 // EventPublisher mengirimkan event realtime ke klien SSE/WebSocket.

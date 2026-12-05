@@ -213,6 +213,55 @@ func (s *Store) UpdateVPNStatus(ctx context.Context, vpnID int64, status string,
 	return err
 }
 
+// GetDashboardStats returns aggregated dashboard counts from the customers and
+// vpn_connections tables. Latency is the most recent latency among ONLINE
+// customers.
+func (s *Store) GetDashboardStats(ctx context.Context) (map[string]interface{}, error) {
+	var stats struct {
+		TotalCustomers int64
+		OnlineCount    int64
+		OfflineCount   int64
+		WarningCount   int64
+		ActiveVPNs     int64
+		TotalVPNs      int64
+		AvgLatency     sql.NullInt64
+	}
+
+	err := database.Pool.QueryRow(ctx, `
+		SELECT
+		  (SELECT COUNT(*) FROM customers),
+		  (SELECT COUNT(*) FROM customers WHERE status = 'ONLINE'),
+		  (SELECT COUNT(*) FROM customers WHERE status = 'OFFLINE'),
+		  (SELECT COUNT(*) FROM customers WHERE status = 'WARNING'),
+		  (SELECT COUNT(*) FILTER (WHERE status IN ('CONNECTED','DISCONNECTED') AND is_active = true) FROM vpn_connections),
+		  (SELECT COUNT(*) FROM vpn_connections),
+		  (SELECT ROUND(AVG(latency_ms)) FROM
+		     (SELECT DISTINCT ON (customer_id) latency_ms FROM ping_results
+		      WHERE status = 'ONLINE' ORDER BY customer_id, pinged_at DESC) t
+		     WHERE latency_ms IS NOT NULL)`).
+		Scan(&stats.TotalCustomers, &stats.OnlineCount, &stats.OfflineCount,
+			&stats.WarningCount, &stats.ActiveVPNs, &stats.TotalVPNs, &stats.AvgLatency)
+	if err != nil {
+		return nil, err
+	}
+
+	out := map[string]interface{}{
+		"total_customers": stats.TotalCustomers,
+		"online_count":    stats.OnlineCount,
+		"offline_count":   stats.OfflineCount,
+		"warning_count":   stats.WarningCount,
+		"active_vpns":     int(stats.ActiveVPNs),
+		"total_vpns":      int(stats.TotalVPNs),
+	}
+	if stats.AvgLatency.Valid {
+		v := int(stats.AvgLatency.Int64)
+		out["avg_latency"] = v
+	} else {
+		out["avg_latency"] = nil
+	}
+	return out, nil
+}
+
 // RetentionWorker periodically prunes old ping results so the history table
 // does not grow unboundedly. Retention in days via env and resumable loop.
 func RetentionWorker(ctx context.Context) {
