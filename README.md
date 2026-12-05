@@ -113,6 +113,10 @@ Debian 12 / Ubuntu 20.04+, akses root, koneksi internet
 PostgreSQL 15+ dengan PostGIS
 Go 1.22+ (build), Node 20+ (build frontend), PM2, Nginx
 Klien VPN: xl2tpd (L2TP), sstp-client (SSTP)
+
+# System limits untuk 10k+ pelanggan (set di /etc/security/limits.conf atau systemd)
+# ulimit -n 65535
+# LimitNOFILE=65535
 ```
 
 ---
@@ -315,17 +319,47 @@ Lihat `.env.example`. Variabel utama:
 | `DATABASE_URL` | – | URL koneksi PostgreSQL |
 | `JWT_SECRET` | – | Secret JWT (wajib ganti) |
 | `ENCRYPTION_KEY` | dev | Kunci AES untuk password VPN |
-| `PING_CONCURRENCY` | 30 | Worker ping paralel |
+| `PING_CONCURRENCY` | 200 | Worker ping paralel (untuk 10k+ customer @5s interval) |
+| `PING_INTERVAL_SEC` | 5 | Interval ping global (detik), 0 = per-customer dari DB |
+| `PING_TIMEOUT_MS` | 1000 | Timeout per ping (ms) |
+| `PING_JITTER_SEC` | 1 | Jitter acak antar batch (detik) |
+| `PING_BATCH_SIZE` | 100 | Batch size DB write |
+| `PING_BATCH_INTERVAL_MS` | 500 | Flush interval batch writer (ms) |
 | `PING_HISTORY_RETENTION_DAYS` | 7 | Retensi riwayat ping |
 | `ADMIN_INITIAL_USERNAME/PASSWORD` | admin/admin123 | Admin pertama |
 | `VITE_GOOGLE_MAPS_API_KEY` | – | Opsional, hanya jika memakai varian peta Google Maps |
 
 ---
 
-## Skala 10.000+ Pelanggan
+## Skala 10.000+ Pelanggan (Realtime 5 detik)
 
-- **Worker pool**: ping paralel 30 worker (configurable) — tidak ada blocking.
-- **Queue**: channel berisi kerja; interval per pelanggan dijadwalkan scheduler.
+Arsitektur baru: **Producer-Consumer Pipeline** (v1.4+)
+
+```
+┌─────────────┐     ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
+│  Scheduler  │────▶│  Job Queue  │────▶│Worker Pool  │────▶│Result Queue │
+│  (1 detik)  │     │  (buffered) │     │ (200+ thd)  │     │  (buffered) │
+└─────────────┘     └─────────────┘     └─────────────┘     └─────────────┘
+                                                                        │
+                                                                        ▼
+                                                               ┌─────────────┐
+                                                               │Batch Writer │
+                                                               │ (100/batch) │
+                                                               └─────────────┘
+                                                                        │
+                                          ┌─────────────────────────────┘
+                                          ▼
+                                 ┌─────────────┐     ┌─────────────┐
+                                 │   PostgreSQL │     │   WebSocket │
+                                 │  (TX per row)│     │  Broadcast  │
+                                 └─────────────┘     └─────────────┘
+```
+
+- **Scheduler**: cek every 1 detik, enqueue customer yang `nextRun <= now`
+- **Worker Pool**: `PING_CONCURRENCY=200` (configurable), single raw ICMP socket shared
+- **Batch Writer**: kumpulkan 100 hasil / flush 500ms → batch DB write
+- **Throughput**: 10.000 pelanggan @ 5 detik = 2.000 ping/detik → 10 pps/worker (nyaman)
+
 - **Peta**: Leaflet marker clustering — tidak ribuan marker individual di zoom rendah.
 - **History**: `ping_results` terindeks `(customer_id, pinged_at DESC)`; cleanup otomatis.
   Untuk skala besar gunakan partisi waktu:

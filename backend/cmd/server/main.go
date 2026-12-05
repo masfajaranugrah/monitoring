@@ -57,7 +57,7 @@ func main() {
 	// --- Monitoring engine ---
 	storer := store.New()
 	vpnManager := vpn.NewManager()
-	engine := ping.NewMonitorEngine(storer, hub, cfg.PingConcurrency, cfg.PingIntervalSec, cfg.PingTimeoutMs, cfg.PingJitterSec, vpnManager.EnsureRoute)
+	engine := ping.NewMonitorEngine(storer, hub, cfg.PingConcurrency, cfg.PingIntervalSec, cfg.PingTimeoutMs, cfg.PingJitterSec, cfg.PingBatchSize, cfg.PingBatchIntervalMs, vpnManager.EnsureRoute)
 	engine.Start(ctx)
 
 	// Handlers use the engine to nudge reloads after customer mutations.

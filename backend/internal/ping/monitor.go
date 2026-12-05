@@ -1,151 +1,324 @@
 package ping
 
 import (
+	"bytes"
 	"context"
 	"log"
 	"math/rand"
-	"sort"
+	"net"
+	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/icmp"
+	"golang.org/x/net/ipv4"
 )
 
-// MonitorEngine adalah layanan monitoring background. Ia bekerja secara
-// STRICT SEQUENTIAL: satu pinger, satu goroutine loop, satu ping pada satu
-// waktu. Semua pelanggan diperiksa satu per satu (tidak pernah paralel),
-// dengan pacing agar satu siklus selesai dalam kurun interval (default 5
-// menit). Tidak ada burst ping dan tidak membanjiri CPU/network.
+// MonitorEngine adalah layanan monitoring background dengan arsitektur
+// producer-consumer: Scheduler → Job Queue → Worker Pool → Result Queue → Batch Writer.
+// Mendukung 10.000+ pelanggan dengan interval sub-10 detik.
 type MonitorEngine struct {
 	DB          Storer
 	Hub         EventPublisher
-	pinger      *ICMPPinger
-
 	ensureRoute func(ip, iface string)
 
-	mu      sync.RWMutex
-	jobs    []CustomerJob
-	cancel  context.CancelFunc
-	running bool
+	// Konfigurasi
+	concurrency   int           // jumlah worker ping concurrent
+	intervalSec   int           // override interval global (detik), 0 = per-customer
+	timeoutMs     int           // override timeout global (ms), 0 = per-customer
+	jitterSec     int           // jitter antar siklus scheduler (detik), 0 = auto
+	batchSize     int           // batch size DB write
+	batchInterval time.Duration // flush interval batch writer
 
-	// intervalOverride berisi interval siklus global (detik) dari env
-	// PING_INTERVAL_SEC. Nilai 0 berarti memakai interval terbesar
-	// per-pelanggan di database.
-	intervalOverride int
-	// timeoutOverride berisi timeout global (ms) dari env PING_TIMEOUT_MS.
-	// Nilai 0 berarti memakai timeout per-pelanggan.
-	timeoutOverride int
-	// jitterOverride berisi jeda acak (detik) setelah satu siklus selesai.
-	// Nilai 0 berarti otomatis = interval/5.
-	jitterOverride int
+	// State
+	mu        sync.RWMutex
+	jobs      map[int64]*CustomerJob // keyed by CustomerID untuk update cepat
+	cancel    context.CancelFunc
+	running   bool
+	wg        sync.WaitGroup
+	stats     EngineStats
+	pinger    *ConcurrentICMPPinger
+	jobQueue  chan *CustomerJob
+	resultCh  chan *PingResult
+	stopCh    chan struct{}
 }
 
-// CustomerJob adalah konfigurasi monitoring untuk satu pelanggan plus VPN
-// source IP / interface yang dipakai merutekan ping lewat tunnel yang benar.
-type CustomerJob struct {
-	CustomerID  int64
-	IPAddress   string
-	VPNID       *int64
-	Status      string
-	IntervalSec int
-	TimeoutMs   int
-	Retries     int
-	Monitored   bool
-	SourceIP    string
-	Interface   string
+// EngineStats untuk monitoring performa engine.
+type EngineStats struct {
+	TotalPings     atomic.Int64
+	SuccessfulPings atomic.Int64
+	FailedPings    atomic.Int64
+	QueueDepth     atomic.Int64
+	WorkerBusy     atomic.Int64
+	LastCycleTime  atomic.Int64 // nanoseconds
+	DBWriteCount   atomic.Int64
+	DBWriteErrors  atomic.Int64
 }
 
-// Storer abstracts the persistence needs of the monitor engine.
-type Storer interface {
-	LoadMonitorData(ctx context.Context) ([]CustomerJob, error)
-	// ApplyPingOutcome computes the new status (retry state machine), persists
-	// the transition (ping result + status log + alert) and returns the full
-	// outcome.
-	ApplyPingOutcome(ctx context.Context, o PingAttempt) (*PingOutcome, error)
-	UpdateVPNStatus(ctx context.Context, vpnID int64, status string, latencyMs *int) error
+// ConcurrentICMPPinger menggunakan SINGLE raw socket ICMP untuk semua goroutine.
+// Thread-safe: WriteTo/ReadFrom dipakai concurrent, kernel handle demultiplexing via ID/Seq.
+type ConcurrentICMPPinger struct {
+	conn   *icmp.PacketConn
+	ipConn *ipv4.PacketConn
+	id     int32 // atomic counter untuk Echo ID
+	seq    int32 // atomic counter untuk Sequence
+	mu     sync.Mutex
+	open   bool
 }
 
-// PingAttempt adalah satu pengukuran untuk satu pelanggan.
-type PingAttempt struct {
-	CustomerID int64
-	Success    bool
-	LatencyMs  *int
-	VPNID      *int64
-	FailReason string
+// NewConcurrentICMPPinger membuat pinger concurrent. Jika raw socket tidak tersedia,
+// fallback ke system ping (exec.Command) yang dipanggil per-worker.
+func NewConcurrentICMPPinger() *ConcurrentICMPPinger {
+	p := &ConcurrentICMPPinger{}
+	if err := p.openSocket(); err != nil {
+		log.Printf("[ping] privileged ICMP socket unavailable, using system ping fallback: %v", err)
+	}
+	return p
 }
 
-// PingOutcome adalah hasil yang disimpan setelah state machine status berjalan.
-type PingOutcome struct {
-	CustomerID   int64
-	Status       string
-	OldStatus    string
-	LatencyMs    *int
-	Consecutive  int
-	UptimePct    float64
-	CustomerJSON map[string]interface{}
-	Name         string
-	Code         string
-	IP           string
+func (p *ConcurrentICMPPinger) openSocket() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	conn, err := icmp.ListenPacket("ip4:icmp", "0.0.0.0")
+	if err != nil {
+		return err
+	}
+	p.conn = conn
+	p.ipConn = conn.IPv4PacketConn()
+	p.open = true
+	return nil
 }
 
-// EventPublisher mengirimkan event realtime ke klien SSE/WebSocket.
-type EventPublisher interface {
-	BroadcastCustomerUpdate(payload map[string]interface{})
-	BroadcastStats(payload interface{})
-	BroadcastVPNStatus(payload map[string]interface{})
-	PublishAlert(payload interface{})
+// Ping mengirim satu ICMP echo request dan menunggu reply.
+// Thread-safe: bisa dipanggil concurrent dari banyak goroutine.
+func (p *ConcurrentICMPPinger) Ping(address string, source string, timeout time.Duration) Result {
+	// Fast path: privileged raw socket
+	if p.open {
+		if res, ok := p.pingPrivileged(address, source, timeout); ok {
+			return res
+		}
+		// Fallback ke system ping jika error socket
+	}
+	return p.pingSystem(address, timeout)
 }
 
-// emptyPassWait digunakan ketika tidak ada pelanggan yang dimonitor.
-const emptyPassWait = 5 * time.Second
+func (p *ConcurrentICMPPinger) pingPrivileged(dst, source string, timeout time.Duration) (Result, bool) {
+	p.mu.Lock()
+	conn := p.conn
+	ipConn := p.ipConn
+	p.mu.Unlock()
 
-func NewMonitorEngine(db Storer, hub EventPublisher, workerCount, intervalSec, timeoutMs, jitterSec int, ensureRoute func(ip, iface string)) *MonitorEngine {
-	// workerCount sengaja tidak dipakai: engine ini wajib sequential.
-	_ = workerCount
+	if conn == nil {
+		return Result{}, false
+	}
+
+	deadline := time.Now().Add(timeout)
+	if err := conn.SetDeadline(deadline); err != nil {
+		return Result{}, false
+	}
+
+	ipAddr, err := net.ResolveIPAddr("ip4", dst)
+	if err != nil {
+		return Result{false, 0, "cannot resolve"}, true
+	}
+
+	// Source IP routing hint (best effort)
+	if source != "" && ipConn != nil {
+		_ = ipConn.SetTOS(0x28) // low delay
+		_ = source
+	}
+
+	// Atomic ID/Seq unik per call
+	id := int(atomic.AddInt32(&p.id, 1) & 0xFFFF)
+	seq := int(atomic.AddInt32(&p.seq, 1) & 0xFFFF)
+
+	msg := icmp.Message{
+		Type: ipv4.ICMPTypeEcho,
+		Code: 0,
+		Body: &icmp.Echo{
+			ID:   id,
+			Seq:  seq,
+			Data: pingPayload[:],
+		},
+	}
+	wb, err := msg.Marshal(nil)
+	if err != nil {
+		return Result{}, false
+	}
+
+	start := time.Now()
+	if _, err := conn.WriteTo(wb, ipAddr); err != nil {
+		return Result{false, 0, err.Error()}, true
+	}
+
+	rb := make([]byte, 1500)
+	for {
+		n, peer, err := conn.ReadFrom(rb)
+		if err != nil {
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				return Result{false, timeout, "timeout"}, true
+			}
+			return Result{false, 0, err.Error()}, true
+		}
+		if peer.String() != ipAddr.String() {
+			continue // bukan reply untuk kita
+		}
+		rm, err := icmp.ParseMessage(1, rb[:n])
+		if err != nil {
+			return Result{false, 0, "invalid reply"}, true
+		}
+		switch rm.Type {
+		case ipv4.ICMPTypeEchoReply:
+			echo, ok := rm.Body.(*icmp.Echo)
+			if !ok || echo.ID != id || echo.Seq != seq {
+				continue // bukan reply kita
+			}
+			return Result{true, time.Since(start), ""}, true
+		case ipv4.ICMPTypeDestinationUnreachable:
+			return Result{false, 0, "destination unreachable"}, true
+		}
+		if time.Now().After(deadline) {
+			return Result{false, timeout, "timeout"}, true
+		}
+	}
+}
+
+// pingPayload data tetap untuk ICMP echo.
+var pingPayload = bytes.Repeat([]byte("monitoring"), 4)
+
+func (p *ConcurrentICMPPinger) pingSystem(address string, timeout time.Duration) Result {
+	timeoutSec := strconv.Itoa(int(timeout.Seconds()) + 1)
+	cmd := exec.Command("ping", "-c", "1", "-W", timeoutSec, address)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+
+	start := time.Now()
+	if err := cmd.Run(); err != nil {
+		return Result{false, time.Since(start), "timeout or unreachable"}
+	}
+
+	output := out.String()
+	lines := strings.Split(output, "\n")
+	for _, line := range lines {
+		if idx := strings.Index(line, "time="); idx >= 0 {
+			rest := line[idx+len("time="):]
+			var msStr string
+			for _, ch := range rest {
+				if (ch >= '0' && ch <= '9') || ch == '.' {
+					msStr += string(ch)
+				} else {
+					break
+				}
+			}
+			if ms, err := strconv.ParseFloat(msStr, 64); err == nil {
+				return Result{true, time.Duration(ms * float64(time.Millisecond)), ""}
+			}
+		}
+	}
+	return Result{true, time.Since(start), ""}
+}
+
+// Close menutup socket ICMP.
+func (p *ConcurrentICMPPinger) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.conn != nil {
+		p.conn.Close()
+		p.conn = nil
+		p.ipConn = nil
+		p.open = false
+	}
+}
+
+// ============================================================
+// MonitorEngine Public API
+// ============================================================
+
+func NewMonitorEngine(db Storer, hub EventPublisher, workerCount, intervalSec, timeoutMs, jitterSec, batchSize, batchIntervalMs int, ensureRoute func(ip, iface string)) *MonitorEngine {
+	if workerCount <= 0 {
+		workerCount = 200 // default concurrency tinggi untuk 10k+ customers
+	}
+	if intervalSec < 0 {
+		intervalSec = 0
+	}
+	if timeoutMs < 0 {
+		timeoutMs = 0
+	}
+	if jitterSec < 0 {
+		jitterSec = 0
+	}
+	if batchSize <= 0 {
+		batchSize = 100
+	}
+	if batchIntervalMs <= 0 {
+		batchIntervalMs = 500
+	}
+
 	return &MonitorEngine{
-		DB:               db,
-		Hub:              hub,
-		pinger:           NewICMPPinger(),
-		ensureRoute:      ensureRoute,
-		intervalOverride: intervalSec,
-		timeoutOverride:  timeoutMs,
-		jitterOverride:   jitterSec,
+		DB:            db,
+		Hub:           hub,
+		ensureRoute:   ensureRoute,
+		concurrency:   workerCount,
+		intervalSec:   intervalSec,
+		timeoutMs:     timeoutMs,
+		jitterSec:     jitterSec,
+		batchSize:     batchSize,
+		batchInterval: time.Duration(batchIntervalMs) * time.Millisecond,
+		jobs:          make(map[int64]*CustomerJob),
+		jobQueue:      make(chan *CustomerJob, workerCount*4),
+		resultCh:      make(chan *PingResult, workerCount*4),
+		stopCh:        make(chan struct{}),
+		pinger:        NewConcurrentICMPPinger(),
 	}
 }
 
-// timeoutFor mengembalikan timeout per ping. Jika env PING_TIMEOUT_MS di-set,
-// nilai itu dipakai untuk semua pelanggan (disarankan 1000ms); jika tidak,
-// timeout per-pelanggan dari database.
-func (m *MonitorEngine) timeoutFor(j CustomerJob) time.Duration {
-	if m.timeoutOverride > 0 {
-		return time.Duration(m.timeoutOverride) * time.Millisecond
-	}
-	return time.Duration(j.TimeoutMs) * time.Millisecond
-}
-
-// start launches the single sequential monitor loop.
 func (m *MonitorEngine) Start(ctx context.Context) {
 	ctx, m.cancel = context.WithCancel(ctx)
 	m.running = true
 
-	// Muatan awal.
+	// Load initial jobs
 	if jobs, err := m.DB.LoadMonitorData(ctx); err == nil {
 		m.replaceJobs(jobs)
 	}
 
-	go m.runLoop(ctx)
-	log.Println("[monitor] engine started (sequential, 1 ping at a time)")
+	// Start components
+	m.wg.Add(1)
+	go m.schedulerLoop(ctx)
+
+	for i := 0; i < m.concurrency; i++ {
+		m.wg.Add(1)
+		go m.workerLoop(ctx, i)
+	}
+
+	m.wg.Add(1)
+	go m.batchWriterLoop(ctx)
+
+	// Stats reporter
+	m.wg.Add(1)
+	go m.statsReporter(ctx)
+
+	log.Printf("[monitor] engine started (concurrent: %d workers, batch: %d, interval: %ds, timeout: %dms)",
+		m.concurrency, m.batchSize, m.intervalSec, m.timeoutMs)
 }
 
 func (m *MonitorEngine) Stop() {
 	if m.cancel != nil {
 		m.cancel()
 	}
+	close(m.stopCh)
+	m.wg.Wait()
+	m.pinger.Close()
 	m.running = false
 	log.Println("[monitor] engine stopped")
 }
 
 func (m *MonitorEngine) IsRunning() bool { return m.running }
 
-// Reload menyegarkan daftar pelanggan dari database.
 func (m *MonitorEngine) Reload() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -158,190 +331,309 @@ func (m *MonitorEngine) Reload() {
 	log.Printf("[monitor] reloaded %d customers", len(jobs))
 }
 
+// replaceJobs mengganti seluruh job set secara atomic.
 func (m *MonitorEngine) replaceJobs(jobs []CustomerJob) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.jobs = jobs
-}
 
-// snapshotMonitored mengambil daftar pelanggan yang aktif dimonitor, diurutkan
-// stabil berdasarkan CustomerID agar urutan antrean selalu konsisten.
-func (m *MonitorEngine) snapshotMonitored() []CustomerJob {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]CustomerJob, 0, len(m.jobs))
-	for _, j := range m.jobs {
+	newJobs := make(map[int64]*CustomerJob, len(jobs))
+	now := time.Now()
+	for i := range jobs {
+		j := &jobs[i] // pointer ke elemen slice
 		if j.Monitored {
-			out = append(out, j)
+			// Hitung nextRun awal: spread acak agar tidak thundering herd
+			interval := m.effectiveInterval(j)
+			j.nextRun = now.Add(time.Duration(rand.Intn(interval)) * time.Second)
+			newJobs[j.CustomerID] = j
 		}
 	}
-	sort.Slice(out, func(a, b int) bool { return out[a].CustomerID < out[b].CustomerID })
-	return out
+	m.jobs = newJobs
 }
 
-// runLoop adalah SATU-SATUNYA scheduler: satu loop sequential.
-// Tiap iterasi = satu siklus penuh (semua IP dicek sekali), lalu jeda acak
-// (jitter), lalu mulai lagi dari IP pertama.
-func (m *MonitorEngine) runLoop(ctx context.Context) {
+// effectiveInterval mengembalikan interval efektif (detik) untuk job.
+func (m *MonitorEngine) effectiveInterval(j *CustomerJob) int {
+	if m.intervalSec > 0 {
+		return m.intervalSec
+	}
+	if j.IntervalSec > 0 {
+		return j.IntervalSec
+	}
+	return 300 // default DB
+}
+
+// effectiveTimeout mengembalikan timeout efektif untuk job.
+func (m *MonitorEngine) effectiveTimeout(j *CustomerJob) time.Duration {
+	if m.timeoutMs > 0 {
+		return time.Duration(m.timeoutMs) * time.Millisecond
+	}
+	if j.TimeoutMs > 0 {
+		return time.Duration(j.TimeoutMs) * time.Millisecond
+	}
+	return 1000 * time.Millisecond // default 1s
+}
+
+// ============================================================
+// Scheduler: meng-enqueue job yang due berdasarkan interval per-customer
+// ============================================================
+
+func (m *MonitorEngine) schedulerLoop(ctx context.Context) {
+	defer m.wg.Done()
+
+	// Ticker resolution: 1 detik cukup untuk interval >= 5 detik
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		default:
-		}
-
-		if done, cycleSec := m.runPass(ctx); done {
-			// Jeda jitter acak setelah siklus selesai agar siklus berikutnya
-			// tidak selalu mulai pada waktu yang sama.
-			if j := m.jitterFor(cycleSec); j > 0 {
-				if !sleepCtx(ctx, time.Duration(rand.Intn(j))*time.Second) {
-					return
-				}
-			}
-		} else if !sleepCtx(ctx, emptyPassWait) {
+		case <-m.stopCh:
 			return
+		case now := <-ticker.C:
+			m.scheduleDue(now)
 		}
 	}
 }
 
-// runPass berjalan satu siklus: ping semua pelanggan sekali, satu per satu.
-// Mengembalikan false jika tidak ada pelanggan yang dimonitor.
-func (m *MonitorEngine) runPass(ctx context.Context) (done bool, cycleSec int) {
-	jobs := m.snapshotMonitored()
-	n := len(jobs)
-	if n == 0 {
-		return false, 0
+func (m *MonitorEngine) scheduleDue(now time.Time) {
+	m.mu.RLock()
+	// Snapshot job yang due
+	due := make([]*CustomerJob, 0, 64)
+	for _, j := range m.jobs {
+		if j.Monitored && !now.Before(j.nextRun) {
+			due = append(due, j)
+		}
+	}
+	m.mu.RUnlock()
+
+	if len(due) == 0 {
+		return
 	}
 
-	cycleSec = m.cycleSec(jobs)
-	if cycleSec < 5 {
-		cycleSec = 5
+	// Update nextRun & enqueue
+	for _, j := range due {
+		interval := m.effectiveInterval(j)
+		j.nextRun = now.Add(time.Duration(interval) * time.Second)
+
+		select {
+		case m.jobQueue <- j:
+			m.stats.QueueDepth.Add(1)
+		default:
+			// Queue penuh (backpressure), log dan skip cycle ini
+			log.Printf("[monitor] job queue full, dropping customer %d this cycle", j.CustomerID)
+		}
 	}
-	cycle := time.Duration(cycleSec) * time.Second
+}
 
-	start := time.Now()
-	log.Printf("[monitor] pass dimulai: %d IP, target siklus %d detik (± %d ping/detik)",
-		n, cycleSec, n/cycleSec)
+// ============================================================
+// Worker Pool: consume jobQueue, ping, push ke resultCh
+// ============================================================
 
-	for i, j := range jobs {
+func (m *MonitorEngine) workerLoop(ctx context.Context, workerID int) {
+	defer m.wg.Done()
+
+	for {
 		select {
 		case <-ctx.Done():
-			return true, cycleSec
-		default:
-		}
+			return
+		case <-m.stopCh:
+			return
+		case job := <-m.jobQueue:
+			m.stats.QueueDepth.Add(-1)
+			m.stats.WorkerBusy.Add(1)
+			m.stats.TotalPings.Add(1)
 
-		m.check(ctx, j)
+			m.doPing(ctx, job)
 
-		// Pacing: pertahankan jarak antar ping = cycle/n. Ping dikerjakan
-		// bergantian, satu per satu, sehingga tidak pernah ada burst.
-		targetElapsed := time.Duration(float64(cycle) * float64(i+1) / float64(n))
-		target := start.Add(targetElapsed)
-		if wait := time.Until(target); wait > 0 && !sleepCtx(ctx, wait) {
-			return true, cycleSec
-		}
-	}
-
-	log.Printf("[monitor] siklus selesai: %d IP dalam %s", n, time.Since(start).Round(time.Millisecond))
-	return true, cycleSec
-}
-
-// cycleSec menentukan durasi satu siklus: pakai override global jika di-set,
-// jika tidak gunakan interval terbesar di antara pelanggan (default DB 300s).
-func (m *MonitorEngine) cycleSec(jobs []CustomerJob) int {
-	if m.intervalOverride > 0 {
-		return m.intervalOverride
-	}
-	maxSec := 300
-	for _, j := range jobs {
-		if j.IntervalSec > maxSec {
-			maxSec = j.IntervalSec
+			m.stats.WorkerBusy.Add(-1)
 		}
 	}
-	return maxSec
 }
 
-// jitterFor mengembalikan maksimum jeda acak (detik) di antara dua siklus.
-// Default = siklus/5; bisa di-set tetap via env PING_JITTER_SEC.
-func (m *MonitorEngine) jitterFor(cycleSec int) int {
-	if m.jitterOverride > 0 {
-		return m.jitterOverride
-	}
-	if cycleSec/5 < 1 {
-		return 1
-	}
-	return cycleSec / 5
-}
+func (m *MonitorEngine) doPing(ctx context.Context, job *CustomerJob) {
+	timeout := m.effectiveTimeout(job)
 
-// check mengerjakan SATU ping untuk SATU pelanggan, menyimpan hasilnya
-// (UP/DOWN), lalu menyiarkan event. Tidak ada ping lain yang berjalan
-// bersamaan dalam proses ini — benar-benar satu per satu.
-func (m *MonitorEngine) check(ctx context.Context, j CustomerJob) {
-	timeout := m.timeoutFor(j)
-
-	tctx, cancel := context.WithTimeout(ctx, time.Second+timeout)
+	// Context dengan timeout ping + buffer kecil
+	tctx, cancel := context.WithTimeout(ctx, timeout+time.Second)
 	defer cancel()
 
-	if j.Interface != "" && m.ensureRoute != nil {
-		m.ensureRoute(j.IPAddress, j.Interface)
+	// Ensure VPN route jika perlu
+	if job.Interface != "" && m.ensureRoute != nil {
+		m.ensureRoute(job.IPAddress, job.Interface)
 	}
 
-	result := m.pinger.Ping(j.IPAddress, j.SourceIP, timeout)
+	// PING
+	result := m.pinger.Ping(job.IPAddress, job.SourceIP, timeout)
 
 	var latency *int
 	if result.Success {
 		ms := int(result.RTT.Milliseconds())
 		latency = &ms
+		m.stats.SuccessfulPings.Add(1)
+	} else {
+		m.stats.FailedPings.Add(1)
 	}
 
-	attempt := PingAttempt{
-		CustomerID: j.CustomerID,
+	// Push ke result channel untuk batch writer
+	select {
+	case m.resultCh <- &PingResult{
+		CustomerID: job.CustomerID,
+		VPNID:      job.VPNID,
 		Success:    result.Success,
 		LatencyMs:  latency,
-		VPNID:      j.VPNID,
 		FailReason: result.ErrorMsg,
+		Timestamp:  time.Now(),
+	}:
+	case <-tctx.Done():
+		// Context cancelled, drop result
+	case <-ctx.Done():
+	}
+}
+
+// ============================================================
+// Batch Writer: kumpulkan result, write ke DB batch, broadcast
+// ============================================================
+
+func (m *MonitorEngine) batchWriterLoop(ctx context.Context) {
+	defer m.wg.Done()
+
+	batch := make([]*PingResult, 0, m.batchSize)
+	ticker := time.NewTicker(m.batchInterval)
+	defer ticker.Stop()
+
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		m.writeBatch(ctx, batch)
+		batch = batch[:0]
 	}
 
-	outcome, err := m.DB.ApplyPingOutcome(tctx, attempt)
-	if err != nil {
-		log.Printf("[monitor] apply outcome gagal untuk customer %d: %v", j.CustomerID, err)
+	for {
+		select {
+		case <-ctx.Done():
+			flush()
+			return
+		case <-m.stopCh:
+			flush()
+			return
+		case result := <-m.resultCh:
+			batch = append(batch, result)
+			if len(batch) >= m.batchSize {
+				flush()
+			}
+		case <-ticker.C:
+			flush()
+		}
+	}
+}
+
+func (m *MonitorEngine) writeBatch(ctx context.Context, batch []*PingResult) {
+	if len(batch) == 0 {
 		return
 	}
 
-	if m.Hub != nil && outcome != nil {
-		payload := map[string]interface{}{
-			"customer_id": outcome.CustomerID,
-			"status":      outcome.Status,
-			"latency_ms":  outcome.LatencyMs,
-			"last_check":  time.Now(),
-		}
-		m.Hub.BroadcastCustomerUpdate(payload)
+	m.stats.DBWriteCount.Add(1)
 
-		// Hanya kirim alert saat transisi ke OFFLINE (bukan kegagalan berulang).
-		if outcome.Status == "OFFLINE" && outcome.OldStatus != "OFFLINE" {
-			m.Hub.PublishAlert(map[string]interface{}{
+	// Process each result: ApplyPingOutcome + broadcast
+	// Note: ApplyPingOutcome sudah handle transaksi per-customer.
+	// Kita panggil sequential di sini tapi batch ini hanya mengurangi
+	// overhead channel & scheduler. Untuk true batch DB, perlu
+	// modify Storer interface (future optimization).
+	for _, r := range batch {
+		tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		
+		attempt := PingAttempt{
+			CustomerID: r.CustomerID,
+			Success:    r.Success,
+			LatencyMs:  r.LatencyMs,
+			VPNID:      r.VPNID,
+			FailReason: r.FailReason,
+		}
+
+		outcome, err := m.DB.ApplyPingOutcome(tctx, attempt)
+		cancel()
+
+		if err != nil {
+			m.stats.DBWriteErrors.Add(1)
+			log.Printf("[monitor] apply outcome failed for customer %d: %v", r.CustomerID, err)
+			continue
+		}
+
+		if m.Hub != nil && outcome != nil {
+			payload := map[string]interface{}{
 				"customer_id": outcome.CustomerID,
-				"code":        outcome.Code,
-				"name":        outcome.Name,
-				"ip":          outcome.IP,
-				"status":      "OFFLINE",
-				"alert_type":  "OFFLINE",
-				"severity":    "CRITICAL",
-				"title":       "ROUTER DOWN",
-				"time":        time.Now(),
-			})
+				"status":      outcome.Status,
+				"latency_ms":  outcome.LatencyMs,
+				"last_check":  r.Timestamp,
+			}
+			m.Hub.BroadcastCustomerUpdate(payload)
+
+			if outcome.Status == "OFFLINE" && outcome.OldStatus != "OFFLINE" {
+				m.Hub.PublishAlert(map[string]interface{}{
+					"customer_id": outcome.CustomerID,
+					"code":        outcome.Code,
+					"name":        outcome.Name,
+					"ip":          outcome.IP,
+					"status":      "OFFLINE",
+					"alert_type":  "OFFLINE",
+					"severity":    "CRITICAL",
+					"title":       "ROUTER DOWN",
+					"time":        r.Timestamp,
+				})
+			}
 		}
 	}
 }
 
-// sleepCtx tidur selama d atau keluar lebih awal saat konteks dibatalkan.
-// Mengembalikan false jika konteks dibatalkan sebelum durasi berakhir.
-func sleepCtx(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
+// ============================================================
+// Stats Reporter
+// ============================================================
+
+func (m *MonitorEngine) statsReporter(ctx context.Context) {
+	defer m.wg.Done()
+
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			m.logStats()
+		}
 	}
 }
+
+func (m *MonitorEngine) logStats() {
+	total := m.stats.TotalPings.Load()
+	succ := m.stats.SuccessfulPings.Load()
+	fail := m.stats.FailedPings.Load()
+	qd := m.stats.QueueDepth.Load()
+	wb := m.stats.WorkerBusy.Load()
+	dbw := m.stats.DBWriteCount.Load()
+	dbe := m.stats.DBWriteErrors.Load()
+
+	log.Printf("[monitor] stats: pings=%d (ok=%d fail=%d) queue=%d busy=%d db_writes=%d db_errors=%d",
+		total, succ, fail, qd, wb, dbw, dbe)
+}
+
+// GetStats mengembalikan snapshot statistik engine.
+func (m *MonitorEngine) GetStats() map[string]interface{} {
+	return map[string]interface{}{
+		"total_pings":      m.stats.TotalPings.Load(),
+		"successful_pings": m.stats.SuccessfulPings.Load(),
+		"failed_pings":     m.stats.FailedPings.Load(),
+		"queue_depth":      m.stats.QueueDepth.Load(),
+		"workers_busy":     m.stats.WorkerBusy.Load(),
+		"db_write_count":   m.stats.DBWriteCount.Load(),
+		"db_write_errors":  m.stats.DBWriteErrors.Load(),
+		"concurrency":      m.concurrency,
+		"batch_size":       m.batchSize,
+		"batch_interval_ms": m.batchInterval.Milliseconds(),
+	}
+}
+

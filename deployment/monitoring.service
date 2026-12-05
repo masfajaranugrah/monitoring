@@ -34,5 +34,14 @@ ProtectHome=read-only
 # VPN tunnel & ping memerlukan akses root/net admin:
 # ReadWritePaths=/etc/ppp /tmp /run
 
+# File descriptor limit untuk 10k+ concurrent connections
+# Butuh: ulimit -n 65535 (worker pool + DB connections + VPN tunnels)
+LimitNOFILE=65535
+LimitNPROC=32768
+
+# Capability untuk raw ICMP socket (ping privileged)
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_DAC_OVERRIDE
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_DAC_OVERRIDE
+
 [Install]
 WantedBy=multi-user.target

@@ -2,6 +2,7 @@ package ping
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -19,6 +20,73 @@ type Result struct {
 	Success  bool
 	RTT      time.Duration
 	ErrorMsg string
+}
+
+// Storer abstracts the persistence needs of the monitor engine.
+type Storer interface {
+	LoadMonitorData(ctx context.Context) ([]CustomerJob, error)
+	ApplyPingOutcome(ctx context.Context, o PingAttempt) (*PingOutcome, error)
+	UpdateVPNStatus(ctx context.Context, vpnID int64, status string, latencyMs *int) error
+}
+
+// EventPublisher mengirimkan event realtime ke klien SSE/WebSocket.
+type EventPublisher interface {
+	BroadcastCustomerUpdate(payload map[string]interface{})
+	BroadcastStats(payload interface{})
+	BroadcastVPNStatus(payload map[string]interface{})
+	PublishAlert(payload interface{})
+}
+
+// CustomerJob adalah konfigurasi monitoring untuk satu pelanggan plus VPN
+// source IP / interface yang dipakai merutekan ping lewat tunnel yang benar.
+type CustomerJob struct {
+	CustomerID  int64
+	IPAddress   string
+	VPNID       *int64
+	Status      string
+	IntervalSec int
+	TimeoutMs   int
+	Retries     int
+	Monitored   bool
+	SourceIP    string
+	Interface   string
+
+	// Internal scheduling
+	nextRun time.Time
+	index   int // untuk heap scheduling
+}
+
+// PingAttempt adalah satu pengukuran untuk satu pelanggan.
+type PingAttempt struct {
+	CustomerID int64
+	Success    bool
+	LatencyMs  *int
+	VPNID      *int64
+	FailReason string
+}
+
+// PingOutcome adalah hasil yang disimpan setelah state machine status berjalan.
+type PingOutcome struct {
+	CustomerID   int64
+	Status       string
+	OldStatus    string
+	LatencyMs    *int
+	Consecutive  int
+	UptimePct    float64
+	CustomerJSON map[string]interface{}
+	Name         string
+	Code         string
+	IP           string
+}
+
+// PingResult adalah hasil satu ping dari worker.
+type PingResult struct {
+	CustomerID int64
+	VPNID      *int64
+	Success    bool
+	LatencyMs  *int
+	FailReason string
+	Timestamp  time.Time
 }
 
 // ICMPPinger performs an ICMP echo request with fallback to the system ping binary.
