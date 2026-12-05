@@ -19,7 +19,7 @@ func Connect(databaseURL string) error {
 		return err
 	}
 
-	cfg.MaxConns = 20
+	cfg.MaxConns = 200
 	cfg.MinConns = 2
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
