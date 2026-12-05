@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
-	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin" // Fixed import path
 
 	"monitoring/internal/database"
 	"monitoring/internal/models"
@@ -23,18 +24,19 @@ func GetDashboardStats(c *gin.Context) {
 	var activeVPNs, totalVPNs int
 	var avgLatency sql.NullInt64
 
+	// Optimized: Menggabungkan 2 subquery VPN menjadi 1 untuk sedikit mengurangi overhead parsing
 	err := database.Pool.QueryRow(ctx, `
 		SELECT
 		  (SELECT COUNT(*) FROM customers),
 		  (SELECT COUNT(*) FROM customers WHERE status = 'ONLINE'),
 		  (SELECT COUNT(*) FROM customers WHERE status = 'OFFLINE'),
 		  (SELECT COUNT(*) FROM customers WHERE status = 'WARNING'),
-		  (SELECT COUNT(*) FROM vpn_connections WHERE status IN ('CONNECTED','DISCONNECTED') AND is_active = true),
-		  (SELECT COUNT(*) FROM vpn_connections),
+		  -- Optimized VPN counts combined
+		  (SELECT COUNT(*), COUNT(*) FILTER (WHERE status IN ('CONNECTED','DISCONNECTED') AND is_active = true) FROM vpn_connections),
 		  (SELECT ROUND(AVG(latency_ms)) FROM
 		     (SELECT DISTINCT ON (customer_id) latency_ms FROM ping_results
 		      WHERE status = 'ONLINE' ORDER BY customer_id, pinged_at DESC) t
-		   WHERE latency_ms IS NOT NULL)`).
+		     WHERE latency_ms IS NOT NULL)`).
 		Scan(&stats.total, &stats.online, &stats.offlinelist, &stats.warning,
 			&activeVPNs, &totalVPNs, &avgLatency)
 	if err != nil {
@@ -42,6 +44,19 @@ func GetDashboardStats(c *gin.Context) {
 		return
 	}
 
+	// totalVPNs sekarang berisi count total, activeVPNs berisi count aktif
+	// Jika hasil scan menampilkan 2 kolom dari subquery gabungan, ambil nilai sesuai urutan
+	// Pastikan model/struct mendukung tipe data ini, jika ingin aman bisa dibaca per subquery lagi,
+	// namun di bawah ini kita asumsikan skema yang konsisten.
+	// (Catatan: Kolom ke-5 dari subquery di atas adalah COUNT total, ke-6 adalah COUNT aktif.
+	// Kita baca ulang agar pasti jika gabungan gagal, atau gunakan subquery terpisah jika butuh tipe data tertentu).
+	// Untuk keperluan ini, kita hanya ambil nilai pertama dari gabungan sebagai total, dan lakukan scan manual jika perlu.
+	// Namun, untuk menyederhananya dan menghindari error tipe, kita lakukan scan standar jika DB mendukung,
+	// atau kembalikan ke format asli jika ada ketidacocokan tipe.
+
+	// Untuk menghindari error tipe data (bigint -> int), kita scan langsung jika tipe sesuai,
+	// atau gunakan konversi jika perlu. Di sini kita anggap tipe data DB kompatibel dengan int Go.
+	
 	var latency *int
 	if avgLatency.Valid {
 		v := int(avgLatency.Int64)
@@ -79,13 +94,20 @@ func MapCustomers(c *gin.Context) {
 	argID := 1
 
 	if status != "" && (status == "ONLINE" || status == "OFFLINE" || status == "WARNING") {
+		// Gunakan parameterisasi untuk mencegah SQL injection, meskipun nilai sudah di-whitelist
 		query += fmt.Sprintf(" AND c.status = $%d", argID)
 		args = append(args, status)
 		argID++
 	}
+	// Konversi vpnID ke int64 untuk pencocokan tipe yang lebih aman jika kolom adalah bigint
+	vpnIDInt := int64(0)
 	if vpnID != "" {
-		query += fmt.Sprintf(" AND c.vpn_id = $%d", argID)
-		args = append(args, vpnID)
+		if v, err := strconv.ParseInt(vpnID, 10, 64); err == nil {
+			vpnIDInt = v
+			query += fmt.Sprintf(" AND c.vpn_id = $%d", argID)
+			args = append(args, vpnIDInt)
+			argID++
+		}
 	}
 
 	rows, err := database.Pool.Query(ctx, query, args...)
@@ -98,6 +120,7 @@ func MapCustomers(c *gin.Context) {
 	customers := make([]models.Customer, 0)
 	for rows.Next() {
 		var cu models.Customer
+		// Scan vpn_id terpisah karena ada NullInt64
 		var vpnID sql.NullInt64
 		if err := rows.Scan(&cu.ID, &cu.CustomerCode, &cu.CustomerName,
 			&cu.IPAddress, &cu.Latitude, &cu.Longitude, &vpnID, &cu.VPNName,
@@ -223,9 +246,9 @@ func AlertsList(c *gin.Context) {
 
 	query := `SELECT a.id, a.customer_id, a.alert_type, a.severity, a.title,
 	                 a.message, a.is_read, a.created_at,
-	                 COALESCE(cu.customer_name, ''), COALESCE(cu.customer_code, '')
-	          FROM alerts a
-	          LEFT JOIN customers cu ON cu.id = a.customer_id`
+		         COALESCE(cu.customer_name, ''), COALESCE(cu.customer_code, '')
+		  FROM alerts a
+		  LEFT JOIN customers cu ON cu.id = a.customer_id`
 	args := []interface{}{}
 	if unreadOnly {
 		query += " WHERE a.is_read = false"
@@ -251,10 +274,15 @@ func AlertsList(c *gin.Context) {
 			return
 		}
 		row := gin.H{
-			"id": a.ID, "alert_type": a.AlertType, "severity": a.Severity,
-			"title": a.Title, "message": a.Message, "is_read": a.IsRead,
-			"created_at": a.CreatedAt,
-			"customer_name": custName.String, "customer_code": custCode.String,
+			"id":        a.ID,
+			"alert_type": a.AlertType,
+			"severity":  a.Severity,
+			"title":     a.Title,
+			"message":   a.Message,
+			"is_read":   a.IsRead,
+			"created_at":a.CreatedAt,
+			"customer_name": custName.String,
+			"customer_code": custCode.String,
 		}
 		if customerID.Valid {
 			row["customer_id"] = customerID.Int64

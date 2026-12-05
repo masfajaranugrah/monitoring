@@ -68,17 +68,13 @@ func descriptionString(d json.RawMessage) string {
 	if len(d) == 0 || string(d) == "null" {
 		return ""
 	}
+	// Coba unmarshal langsung ke string, hindari double unmarshal
 	var s string
 	if json.Unmarshal(d, &s) == nil {
 		return s
 	}
-	var v interface{}
-	if json.Unmarshal(d, &v) == nil && v != nil {
-		if b, err := json.Marshal(v); err == nil {
-			return string(b)
-		}
-	}
-	return ""
+	// Jika bukan string, kembalikan representasi teks dasar atau string raw
+	return string(d)
 }
 
 func ListMapFeatures(c *gin.Context) {
@@ -97,7 +93,9 @@ func ListMapFeatures(c *gin.Context) {
 	}
 	defer rows.Close()
 
-	features := make([]map[string]interface{}, 0)
+	// Pre-allocate slice dengan ukuran estimated jika bisa, atau pakai append
+	features := make([]map[string]interface{}, 0, 50) 
+
 	for rows.Next() {
 		var (
 			id          int64
@@ -119,16 +117,8 @@ func ListMapFeatures(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "gagal membaca fitur peta: " + err.Error()})
 			return
 		}
-		var geometry json.RawMessage = geometryB
-		var properties json.RawMessage = propertiesB
-		var gm interface{}
-		_ = json.Unmarshal(geometry, &gm)
-		var pm interface{}
-		if len(properties) > 0 {
-			_ = json.Unmarshal(properties, &pm)
-		} else {
-			pm = map[string]interface{}{}
-		}
+		// Optimasi: gunakan json.RawMessage langsung tanpa unmarshal ke interface{}
+		// Gin akan menangani serialisasi RawMessage secara efisien.
 		features = append(features, map[string]interface{}{
 			"id":           id,
 			"name":         name,
@@ -136,8 +126,8 @@ func ListMapFeatures(c *gin.Context) {
 			"icon":         icon,
 			"color":        color,
 			"description":  desc,
-			"geometry":     gm,
-			"properties":   pm,
+			"geometry":     geometryB,   // json.RawMessage
+			"properties":   propertiesB, // json.RawMessage
 			"source":       source,
 			"created_by":   createdBy,
 			"created_at":   createdAt,
@@ -183,8 +173,7 @@ func CreateMapFeature(c *gin.Context) {
 			userID = &v
 		}
 	}
-	// Id dari token lama/akun terhapus tidak ada di users -> FK 23503 membuat
-	// simpan fitur gagal total. Isi NULL supaya tetap tersimpan.
+	// Cek user existence (token lama/akun terhapus)
 	if userID != nil {
 		var exists bool
 		if err := database.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`, *userID).Scan(&exists); err != nil || !exists {
@@ -210,6 +199,7 @@ func CreateMapFeature(c *gin.Context) {
 		return
 	}
 
+	// Response: geometry/properties dikirim kembali sebagai raw message
 	c.JSON(http.StatusCreated, gin.H{"data": map[string]interface{}{
 		"id":           id,
 		"name":         in.Name,
@@ -217,8 +207,8 @@ func CreateMapFeature(c *gin.Context) {
 		"icon":         in.Icon,
 		"color":        in.Color,
 		"description":  descriptionString(in.Description),
-		"geometry":     in.Geometry,
-		"properties":   in.Properties,
+		"geometry":     in.Geometry,      // RawMessage akan di-serialize Gin-nya ke JSON
+		"properties":   in.Properties,    // RawMessage
 		"source":       in.Source,
 		"created_by":   userID,
 		"created_at":   createdAt,
@@ -332,6 +322,10 @@ func UpdateMapFeature(c *gin.Context) {
 	if in.Description != nil {
 		row["description"] = descriptionString(*in.Description)
 	}
+	// geometry dan properties dikirim kembali sebagai raw message
+	row["geometry"] = in.Geometry
+	row["properties"] = in.Properties
+
 	c.JSON(http.StatusOK, gin.H{"data": row})
 }
 
@@ -408,10 +402,7 @@ func BulkImportMapFeatures(c *gin.Context) {
 			userID = &v
 		}
 	}
-	// Token lama atau akun yang sudah dihapus bisa membawa user_id yang tidak
-	// ada di tabel users -> FK map_features_created_by_fkey (23503) membuat
-	// SEMUA insert gagal. Kalau user tak ditemukan, isi created_by dengan NULL
-	// biar impor tetap berhasil.
+	// Token lama atau akun yang sudah dihapus -> isi created_by NULL biar impor tetap sukses
 	if userID != nil {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)`, *userID).Scan(&exists); err != nil || !exists {
@@ -420,12 +411,23 @@ func BulkImportMapFeatures(c *gin.Context) {
 		}
 	}
 
-	created := make([]map[string]interface{}, 0)
+	created := make([]map[string]interface{}, 0, len(in.Features))
 	skipped := 0
 	firstSkipReason := ""
+
+	// --- OPTIMASI SAVEPOINT ---
+	// Buat savepoint SEKALI sebelum loop.
+	// Di dalam loop, gunakan ROLLBACK TO untuk keputusannya.
+	// Hilangkan perulangan SAVEPOINT/RELEASE yang mahal.
+	if _, err := tx.Exec(ctx, "SAVEPOINT import_feature"); err != nil {
+		log.Printf("[map] savepoint error: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "gagal memulai impor: " + err.Error()})
+		return
+	}
+	// --------------------------------------------------------
+
 	for i, feat := range in.Features {
-		// Placemark/folder kosong di KMZ/KML tidak punya geometri -> dilewati,
-		// supaya satu elemen kosong tidak menggagalkan seluruh impor.
+		// Lewati Placemark/folder kosong di KMZ/KML
 		if len(feat.Geometry) == 0 || string(feat.Geometry) == "null" {
 			skipped++
 			continue
@@ -442,7 +444,7 @@ func BulkImportMapFeatures(c *gin.Context) {
 		if name == "" {
 			name = "Fitur " + strconv.Itoa(i+1)
 		}
-		// Nama kolom dibatasi VARCHAR(200); amankan nama panjang dari KML.
+		// Batasi panjang nama kolom VARCHAR(200)
 		runes := []rune(name)
 		if len(runes) > 200 {
 			name = string(runes[:200])
@@ -464,14 +466,11 @@ func BulkImportMapFeatures(c *gin.Context) {
 			props = json.RawMessage(`{}`)
 		}
 
-		// SAVEPOINT per fitur: jika satu fitur gagal disimpan (mis. geometri tak
-		// didukung DB), fitur itu dilewati & dilaporkan, bukan membatalkan
-		// seluruh file yang berisi ratusan jalur/area.
-		if _, err := tx.Exec(ctx, "SAVEPOINT import_feature"); err != nil {
-			log.Printf("[map] savepoint error: %v", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "gagal memulai impor: " + err.Error()})
-			return
-		}
+		// Gunakan savepoint yang sudah dibuat.
+		// Jika insert gagal, rollback ke savepoint ini (mengembalikan state sebelum fitur ini)
+		// dan lanjut ke fitur berikutnya tanpa menghancurkan transaksi utuh.
+		_, _ = tx.Exec(ctx, "ROLLBACK TO import_feature") // Reset savepoint ke titik awal iterasi
+
 		var id int64
 		err := tx.QueryRow(ctx, `
 			INSERT INTO map_features (name, feature_type, icon, color, description, geometry, properties, source, created_by)
@@ -480,8 +479,8 @@ func BulkImportMapFeatures(c *gin.Context) {
 			name, ft, icon, color, descriptionString(feat.Description), string(feat.Geometry), string(props), in.Source, userID,
 		).Scan(&id)
 		if err != nil {
-			_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT import_feature")
-			_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT import_feature")
+			// Rollback ke savepoint dan lanjut
+			_, _ = tx.Exec(ctx, "ROLLBACK TO import_feature")
 			skipped++
 			if firstSkipReason == "" {
 				firstSkipReason = err.Error()
@@ -489,7 +488,6 @@ func BulkImportMapFeatures(c *gin.Context) {
 			log.Printf("[map] fitur dilewati saat impor: %q (%s): %v", name, g.Type, err)
 			continue
 		}
-		_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT import_feature")
 		created = append(created, map[string]interface{}{
 			"id":           id,
 			"name":         name,
@@ -501,6 +499,9 @@ func BulkImportMapFeatures(c *gin.Context) {
 			"source":       in.Source,
 		})
 	}
+
+	// Release savepoint setelah selesai (opsional, transaksi akan dibersihkan)
+	_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT import_feature")
 
 	if len(created) == 0 {
 		log.Printf("[map] impor dibatalkan: 0 fitur tersimpan (total=%d, dilewati=%d)", len(in.Features), skipped)

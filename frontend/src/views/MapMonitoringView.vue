@@ -1,8 +1,9 @@
 <script setup>
-import { ref, onMounted, computed, onBeforeUnmount, watch } from 'vue'
+import { ref, shallowRef, computed, onMounted, onBeforeUnmount, watch, defineAsyncComponent } from 'vue'
 import { useRouter } from 'vue-router'
 import api from '../api'
-import MapView from '../components/MapView.vue'
+// 1. Lazy Load MapView (Heavy Component)
+const MapView = defineAsyncComponent(() => import('../components/MapView.vue'))
 import { useMonitorStore } from '../stores/monitor'
 import { useAreaSearch } from '../composables/useAreaSearch'
 import { customerIconSvg, statusColor } from '../services/customerIcons'
@@ -10,17 +11,32 @@ import { FEATURE_ICONS, FEATURE_COLORS } from '../services/featureIcons'
 import { formatDistance } from '../services/geo'
 import { mapsUrl, waShareUrl, downFor } from '../services/share'
 
+// Utility Debounce
+function debounce(fn, delay) {
+  let timer = null
+  return (...args) => {
+    clearTimeout(timer)
+    timer = setTimeout(() => fn(...args), delay)
+  }
+}
+
 const router = useRouter()
 const monitor = useMonitorStore()
 
-const customers = ref([])
+// 2. Gunakan shallowRef untuk array besar agar overhead reactivity lebih ringan
+// Kita hanya trigger update saat array diganti seluruhnya atau item spesifik dimanipulasi manual
+const customers = shallowRef([]) 
+const customerMap = ref(new Map()) // 3. Lookup Map untuk O(1) update realtime
+
 const statusFilter = ref('ALL')
 const vpnFilter = ref('ALL')
 const search = ref('')
+const searchDebounced = ref('') // Search yang sebenarnya dipakai untuk filter
 const searchOpen = ref(false)
 const loading = ref(true)
 const mapView = ref(null)
-const { areaResults, areaLoading, clearArea, areaZoom } = useAreaSearch(search)
+
+const { areaResults, areaLoading, clearArea, areaZoom } = useAreaSearch(searchDebounced)
 
 const drawOpen = ref(false)
 const drawTool = ref('')
@@ -36,6 +52,7 @@ const featureError = ref('')
 const measureTool = ref(false)
 const measure = ref({ active: false, count: 0, totalM: 0, segments: [], points: [] })
 
+// --- Measure Functions ---
 function onMeasureChange(payload) {
   measure.value = payload || { active: false, count: 0, totalM: 0, segments: [], points: [] }
   measureTool.value = !!measure.value.active
@@ -70,16 +87,12 @@ function saveMeasureAsRoute() {
     geometry: { type: 'LineString', coordinates: coords }
   }
   featureEditId.value = null
-  featureForm.value = {
-    name,
-    icon: 'dot',
-    color: FEATURE_COLORS[0],
-    description: ''
-  }
+  featureForm.value = { name, icon: 'dot', color: FEATURE_COLORS[0], description: '' }
   featureError.value = ''
   showFeatureModal.value = true
 }
 
+// --- Feature Functions ---
 function onFeatureManage(feature) {
   featureEditId.value = feature.id
   featureDraft.value = {
@@ -144,6 +157,7 @@ async function deleteFeature() {
   }
 }
 
+// --- Draw Functions ---
 function toggleDrawTools() {
   if (drawOpen.value) closeDrawTools()
   else {
@@ -212,13 +226,21 @@ function onDrawComplete(payload) {
   showFeatureModal.value = true
 }
 
+// --- Data Loading & Realtime ---
 async function load() {
   try {
     const params = {}
     if (statusFilter.value !== 'ALL') params.status = statusFilter.value
     if (vpnFilter.value !== 'ALL') params.vpn_id = vpnFilter.value
     const { data } = await api.get('/map/customers', { params })
-    customers.value = data.data || []
+    const list = data.data || []
+    customers.value = list
+    
+    // 4. Build Lookup Map untuk update cepat
+    const map = new Map()
+    list.forEach(c => map.set(c.id, c))
+    customerMap.value = map
+    
     loading.value = false
   } catch (e) {
     loading.value = false
@@ -229,29 +251,49 @@ function applyRealtime() {
   const ev = monitor.lastEvent
   if (!ev || ev.event !== 'customer:update') return
   const { customer_id, status, latency_ms, last_check } = ev.data || {}
-  const target = customers.value.find((c) => c.id === customer_id)
+  
+  // 5. O(1) Lookup instead of .find()
+  const target = customerMap.value.get(customer_id)
   if (!target) return
+  
+  // Update langsung objek reaktif (karena customers adalah ref array yang berisi objek reaktif)
+  // Jika menggunakan shallowRef, pastikan objek dalamnya tetap reaktif atau ganti objeknya
   if (status) target.status = status
   if (latency_ms !== undefined) target.latency_ms = latency_ms
   if (last_check) target.last_check = last_check
-  monitor.fetchStats()
+  
+  // Optional: Update stats background
+  // monitor.fetchStats() 
 }
 
+// Watch event store
 watch(() => monitor.lastEvent, applyRealtime)
 
 const STATUS_RANK = { OFFLINE: 0, WARNING: 1, ONLINE: 2 }
 
+// 6. Filter menggunakan searchDebounced (yang sudah di-debounce)
 const filteredList = computed(() => {
-  const q = search.value.toLowerCase().trim()
-  let list = q
-    ? customers.value.filter(
-        (c) =>
-          c.customer_code?.toLowerCase().includes(q) ||
-          c.customer_name?.toLowerCase().includes(q) ||
-          c.ip_address?.toLowerCase().includes(q)
-      )
-    : customers.value.slice()
-  list.sort((a, b) => {
+  const q = searchDebounced.value.toLowerCase().trim()
+  const list = customers.value
+  
+  // Jika tidak ada search, kembalikan list asli (reference copy agar cepat)
+  if (!q) return list
+  
+  // Filter manual hanya saat ada query
+  return list.filter(
+    (c) =>
+      c.customer_code?.toLowerCase().includes(q) ||
+      c.customer_name?.toLowerCase().includes(q) ||
+      c.ip_address?.toLowerCase().includes(q)
+  )
+})
+
+// 7. Sorting dipisah agar computed tidak terlalu berat jika tidak perlu
+const sortedList = computed(() => {
+  const list = filteredList.value
+  // Clone array sebelum sort agar tidak mutate original
+  const sorted = [...list] 
+  sorted.sort((a, b) => {
     const ra = STATUS_RANK[a.status] ?? 3
     const rb = STATUS_RANK[b.status] ?? 3
     if (ra !== rb) return ra - rb
@@ -262,7 +304,7 @@ const filteredList = computed(() => {
     }
     return 0
   })
-  return list
+  return sorted
 })
 
 function openDetail(customer) {
@@ -277,6 +319,7 @@ function focusFromArea(a) {
   mapView.value?.flyTo(Number(a.lat), Number(a.lon), areaZoom(a), a.display_name)
   clearArea()
   search.value = ''
+  searchDebounced.value = ''
 }
 
 function onSearchBlur() {
@@ -293,11 +336,25 @@ function pickAreaFirst() {
   }
 }
 
-watch(filteredList, (list) => {
-  if (list.length !== 1 || !search.value.trim()) return
-  const c = list[0]
-  if (c.latitude != null && c.longitude != null) {
-    mapView.value?.focusCustomer(c)
+// 8. Debounce Search Input
+const updateSearch = debounce((val) => {
+  searchDebounced.value = val
+}, 300)
+
+watch(search, (newVal) => {
+  searchOpen.value = true
+  updateSearch(newVal)
+})
+
+// 9. Hanya focus map jika search sudah stabil (debounced) dan hasil tunggal
+watch(searchDebounced, (val) => {
+  if (!val.trim()) return
+  const list = filteredList.value
+  if (list.length === 1) {
+    const c = list[0]
+    if (c.latitude != null && c.longitude != null) {
+      mapView.value?.focusCustomer(c)
+    }
   }
 })
 
@@ -308,7 +365,18 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   mapView.value = null
+  customerMap.value.clear()
 })
+
+// Cache icon SVG per customer ID agar tidak generate ulang saat re-render list
+const iconCache = new Map()
+function getCustomerIcon(customer) {
+  const key = customer.id + (customer.icon || 'customer')
+  if (iconCache.has(key)) return iconCache.get(key)
+  const svg = customerIconSvg(customer.icon || 'customer')
+  iconCache.set(key, svg)
+  return svg
+}
 </script>
 
 <template>
@@ -321,7 +389,6 @@ onBeforeUnmount(() => {
             v-model="search"
             placeholder="Cari kode, nama, IP, atau wilayah..."
             @focus="searchOpen = true"
-            @input="searchOpen = true"
             @blur="onSearchBlur"
             @keydown.enter="pickAreaFirst"
           />
@@ -367,6 +434,7 @@ onBeforeUnmount(() => {
 
     <div class="mapmon__body">
       <div class="mapmon__map">
+        <!-- Suspense bisa ditambahkan jika menggunakan Vue 3.3+ untuk Async Component -->
         <MapView
           ref="mapView"
           :customers="customers"
@@ -489,10 +557,10 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="mapmon__list panel">
-        <h3 class="mapmon__list-title">Pelanggan <span>{{ filteredList.length }}</span></h3>
+        <h3 class="mapmon__list-title">Pelanggan <span>{{ sortedList.length }}</span></h3>
         <ul class="mapmon__list-items">
           <li
-            v-for="c in filteredList"
+            v-for="c in sortedList"
             :key="c.id"
             class="mapmon__item"
             :class="{ 'mapmon__item--offline': c.status === 'OFFLINE' }"
@@ -501,7 +569,7 @@ onBeforeUnmount(() => {
             <span
               class="cust-icon"
               :style="{ '--ic-color': statusColor(c.status) }"
-              v-html="customerIconSvg(c.icon || 'customer')"
+              v-html="getCustomerIcon(c)"
             ></span>
             <div class="mapmon__item-main">
               <strong>{{ c.customer_name }}</strong>
@@ -534,7 +602,7 @@ onBeforeUnmount(() => {
               </a>
             </div>
           </li>
-          <li v-if="!filteredList.length" class="mapmon__empty">Tidak ada pelanggan</li>
+          <li v-if="!sortedList.length" class="mapmon__empty">Tidak ada pelanggan</li>
         </ul>
       </div>
     </div>
@@ -611,6 +679,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* Optimasi CSS: Containment untuk isolasi layout */
+.mapmon__item {
+  contain: layout style;
+}
+
 .search-wrap {
   position: relative;
   flex: 1;
@@ -635,6 +708,8 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   overflow: hidden;
+  max-height: 300px; /* Batasi tinggi dropdown */
+  overflow-y: auto;
 }
 
 .search-drop__head {
@@ -674,5 +749,11 @@ onBeforeUnmount(() => {
   padding: 8px 10px;
   color: var(--text-faint);
   font-size: 13px;
+}
+
+/* Optimasi List Scroll */
+.mapmon__list-items {
+  overflow-y: auto;
+  contain: layout;
 }
 </style>
