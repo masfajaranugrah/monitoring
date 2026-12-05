@@ -2,6 +2,7 @@ package ping
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"log"
 	"math/rand"
@@ -18,8 +19,9 @@ import (
 )
 
 // MonitorEngine adalah layanan monitoring background dengan arsitektur
-// producer-consumer: Scheduler → Job Queue → Worker Pool → Result Queue → Batch Writer.
-// Mendukung 10.000+ pelanggan dengan interval sub-10 detik.
+// producer-consumer: Scheduler (min-heap) → Job Channel → Worker Pool →
+// Result Queue → Batch Writer. Mendukung 10.000+ pelanggan dengan interval
+// 10 menit dan CPU/ram rendah.
 type MonitorEngine struct {
 	DB          Storer
 	Hub         EventPublisher
@@ -33,16 +35,19 @@ type MonitorEngine struct {
 	batchSize     int           // batch size DB write
 	batchInterval time.Duration // flush interval batch writer
 
+	// Scheduler state (min-heap + channel-driven)
+	jobHeap  jobHeap            // min-heap ordered by nextRun time
+	jobMap   map[int64]*CustomerJob // O(1) lookup by customer id
+	jobChan  chan *CustomerJob  // channel untuk job yang sudah due
+	resultCh chan *PingResult   // channel hasil ping untuk batch writer
+	mu       sync.RWMutex
+
 	// State
-	mu        sync.RWMutex
-	jobs      map[int64]*CustomerJob // keyed by CustomerID untuk update cepat
 	cancel    context.CancelFunc
 	running   bool
 	wg        sync.WaitGroup
 	stats     EngineStats
 	pinger    *ConcurrentICMPPinger
-	jobQueue  chan *CustomerJob
-	resultCh  chan *PingResult
 	stopCh    chan struct{}
 }
 
@@ -236,12 +241,45 @@ func (p *ConcurrentICMPPinger) Close() {
 }
 
 // ============================================================
+// Min-heap untuk scheduling job berdasarkan nextRun
+// ============================================================
+
+// jobHeap implements heap.Interface dan menyimpan *CustomerJob terurut
+// berdasarkan nextRun (yang paling awal di root).
+type jobHeap []*CustomerJob
+
+func (h jobHeap) Len() int           { return len(h) }
+func (h jobHeap) Less(i, j int) bool { return h[i].nextRun.Before(h[j].nextRun) }
+func (h jobHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+
+func (h *jobHeap) Push(x interface{}) {
+	n := len(*h)
+	job := x.(*CustomerJob)
+	job.index = n
+	*h = append(*h, job)
+}
+
+func (h *jobHeap) Pop() interface{} {
+	old := *h
+	n := len(old)
+	job := old[n-1]
+	old[n-1] = nil
+	job.index = -1
+	*h = old[:n-1]
+	return job
+}
+
+// ============================================================
 // MonitorEngine Public API
 // ============================================================
 
 func NewMonitorEngine(db Storer, hub EventPublisher, workerCount, intervalSec, timeoutMs, jitterSec, batchSize, batchIntervalMs int, ensureRoute func(ip, iface string)) *MonitorEngine {
 	if workerCount <= 0 {
-		workerCount = 200 // default concurrency tinggi untuk 10k+ customers
+		workerCount = 100 // default concurrency untuk 10k+ customers
 	}
 	if intervalSec < 0 {
 		intervalSec = 0
@@ -269,9 +307,10 @@ func NewMonitorEngine(db Storer, hub EventPublisher, workerCount, intervalSec, t
 		jitterSec:     jitterSec,
 		batchSize:     batchSize,
 		batchInterval: time.Duration(batchIntervalMs) * time.Millisecond,
-		jobs:          make(map[int64]*CustomerJob),
-		jobQueue:      make(chan *CustomerJob, workerCount*4),
-		resultCh:      make(chan *PingResult, workerCount*4),
+		jobHeap:       make(jobHeap, 0),
+		jobMap:        make(map[int64]*CustomerJob),
+		jobChan:       make(chan *CustomerJob, workerCount*2),
+		resultCh:      make(chan *PingResult, workerCount*2),
 		stopCh:        make(chan struct{}),
 		pinger:        NewConcurrentICMPPinger(),
 	}
@@ -284,6 +323,9 @@ func (m *MonitorEngine) Start(ctx context.Context) {
 	// Load initial jobs
 	if jobs, err := m.DB.LoadMonitorData(ctx); err == nil {
 		m.replaceJobs(jobs)
+		log.Printf("[monitor] loaded %d customers", len(jobs))
+	} else {
+		log.Printf("[monitor] load monitor data failed: %v", err)
 	}
 
 	// Start components
@@ -313,6 +355,7 @@ func (m *MonitorEngine) Stop() {
 	close(m.stopCh)
 	m.wg.Wait()
 	m.pinger.Close()
+	close(m.jobChan)
 	m.running = false
 	log.Println("[monitor] engine stopped")
 }
@@ -331,23 +374,23 @@ func (m *MonitorEngine) Reload() {
 	log.Printf("[monitor] reloaded %d customers", len(jobs))
 }
 
-// replaceJobs mengganti seluruh job set secara atomic.
+// replaceJobs mengganti seluruh job set secara atomic dan membangun ulang min-heap.
 func (m *MonitorEngine) replaceJobs(jobs []CustomerJob) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	newJobs := make(map[int64]*CustomerJob, len(jobs))
+	heap.Init(&m.jobHeap)
+	m.jobMap = make(map[int64]*CustomerJob, len(jobs))
 	now := time.Now()
 	for i := range jobs {
 		j := &jobs[i] // pointer ke elemen slice
 		if j.Monitored {
-			// Hitung nextRun awal: spread acak agar tidak thundering herd
 			interval := m.effectiveInterval(j)
 			j.nextRun = now.Add(time.Duration(rand.Intn(interval)) * time.Second)
-			newJobs[j.CustomerID] = j
+			heap.Push(&m.jobHeap, j)
+			m.jobMap[j.CustomerID] = j
 		}
 	}
-	m.jobs = newJobs
 }
 
 // effectiveInterval mengembalikan interval efektif (detik) untuk job.
@@ -373,13 +416,14 @@ func (m *MonitorEngine) effectiveTimeout(j *CustomerJob) time.Duration {
 }
 
 // ============================================================
-// Scheduler: meng-enqueue job yang due berdasarkan interval per-customer
+// Scheduler: min-heap driven, channel-based dispatch
 // ============================================================
 
 func (m *MonitorEngine) schedulerLoop(ctx context.Context) {
 	defer m.wg.Done()
 
-	// Ticker resolution: 1 detik cukup untuk interval >= 5 detik
+	// Ticker resolution: 1 detik cukup untuk interval >= 5 detik.
+	// Untuk interval 600 detik (10 menit) ini sangat hemat CPU.
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
@@ -395,38 +439,47 @@ func (m *MonitorEngine) schedulerLoop(ctx context.Context) {
 	}
 }
 
+// scheduleDue memindahkan semua job yang nextRun-nya sudah lewat dari heap
+// ke jobChan agar worker bisa memprosesnya. Setelah diproses, jadwal berikutnya
+// dihitung dan job dikembalikan ke heap.
 func (m *MonitorEngine) scheduleDue(now time.Time) {
-	m.mu.RLock()
-	// Snapshot job yang due
-	due := make([]*CustomerJob, 0, 64)
-	for _, j := range m.jobs {
-		if j.Monitored && !now.Before(j.nextRun) {
-			due = append(due, j)
+	m.mu.Lock()
+
+	// Pop semua job yang due dari heap
+	var due []*CustomerJob
+	for m.jobHeap.Len() > 0 {
+		top := m.jobHeap[0] // lihat root tanpa pop
+		if now.Before(top.nextRun) {
+			break // belum ada yang due
 		}
+		job := heap.Pop(&m.jobHeap).(*CustomerJob)
+		due = append(due, job)
 	}
-	m.mu.RUnlock()
 
 	if len(due) == 0 {
+		m.mu.Unlock()
 		return
 	}
 
-	// Update nextRun & enqueue
+	// Kirim ke jobChan (non-blocking dengan backpressure)
 	for _, j := range due {
-		interval := m.effectiveInterval(j)
-		j.nextRun = now.Add(time.Duration(interval) * time.Second)
-
 		select {
-		case m.jobQueue <- j:
+		case m.jobChan <- j:
 			m.stats.QueueDepth.Add(1)
 		default:
-			// Queue penuh (backpressure), log dan skip cycle ini
-			log.Printf("[monitor] job queue full, dropping customer %d this cycle", j.CustomerID)
+			// Channel penuh (backpressure), jadwalkan ulang segera
+			interval := m.effectiveInterval(j)
+			j.nextRun = now.Add(time.Duration(interval) * time.Second)
+			heap.Push(&m.jobHeap, j)
+			log.Printf("[monitor] job channel full, rescheduling customer %d", j.CustomerID)
 		}
 	}
+
+	m.mu.Unlock()
 }
 
 // ============================================================
-// Worker Pool: consume jobQueue, ping, push ke resultCh
+// Worker Pool: consume jobChan, ping, push ke resultCh
 // ============================================================
 
 func (m *MonitorEngine) workerLoop(ctx context.Context, workerID int) {
@@ -438,16 +491,33 @@ func (m *MonitorEngine) workerLoop(ctx context.Context, workerID int) {
 			return
 		case <-m.stopCh:
 			return
-		case job := <-m.jobQueue:
+		case job, ok := <-m.jobChan:
+			if !ok {
+				return // channel ditutup
+			}
 			m.stats.QueueDepth.Add(-1)
 			m.stats.WorkerBusy.Add(1)
 			m.stats.TotalPings.Add(1)
 
 			m.doPing(ctx, job)
 
+			// Jadwalkan ulang job untuk cycle berikutnya (tidak ada di heap saat ini)
+			m.rescheduleJob(job)
+
 			m.stats.WorkerBusy.Add(-1)
 		}
 	}
+}
+
+// rescheduleJob menghitung nextRun berikutnya dan memasukkan job kembali ke heap.
+func (m *MonitorEngine) rescheduleJob(job *CustomerJob) {
+	interval := m.effectiveInterval(job)
+	nextRun := time.Now().Add(time.Duration(interval) * time.Second)
+
+	m.mu.Lock()
+	job.nextRun = nextRun
+	heap.Push(&m.jobHeap, job)
+	m.mu.Unlock()
 }
 
 func (m *MonitorEngine) doPing(ctx context.Context, job *CustomerJob) {
@@ -517,7 +587,11 @@ func (m *MonitorEngine) batchWriterLoop(ctx context.Context) {
 		case <-m.stopCh:
 			flush()
 			return
-		case result := <-m.resultCh:
+		case result, ok := <-m.resultCh:
+			if !ok {
+				flush()
+				return
+			}
 			batch = append(batch, result)
 			if len(batch) >= m.batchSize {
 				flush()
@@ -536,13 +610,9 @@ func (m *MonitorEngine) writeBatch(ctx context.Context, batch []*PingResult) {
 	m.stats.DBWriteCount.Add(1)
 
 	// Process each result: ApplyPingOutcome + broadcast
-	// Note: ApplyPingOutcome sudah handle transaksi per-customer.
-	// Kita panggil sequential di sini tapi batch ini hanya mengurangi
-	// overhead channel & scheduler. Untuk true batch DB, perlu
-	// modify Storer interface (future optimization).
 	for _, r := range batch {
 		tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		
+
 		attempt := PingAttempt{
 			CustomerID: r.CustomerID,
 			Success:    r.Success,
@@ -624,16 +694,17 @@ func (m *MonitorEngine) logStats() {
 // GetStats mengembalikan snapshot statistik engine.
 func (m *MonitorEngine) GetStats() map[string]interface{} {
 	return map[string]interface{}{
-		"total_pings":      m.stats.TotalPings.Load(),
-		"successful_pings": m.stats.SuccessfulPings.Load(),
-		"failed_pings":     m.stats.FailedPings.Load(),
-		"queue_depth":      m.stats.QueueDepth.Load(),
-		"workers_busy":     m.stats.WorkerBusy.Load(),
-		"db_write_count":   m.stats.DBWriteCount.Load(),
-		"db_write_errors":  m.stats.DBWriteErrors.Load(),
-		"concurrency":      m.concurrency,
-		"batch_size":       m.batchSize,
+		"total_pings":       m.stats.TotalPings.Load(),
+		"successful_pings":  m.stats.SuccessfulPings.Load(),
+		"failed_pings":      m.stats.FailedPings.Load(),
+		"queue_depth":       m.stats.QueueDepth.Load(),
+		"workers_busy":      m.stats.WorkerBusy.Load(),
+		"db_write_count":    m.stats.DBWriteCount.Load(),
+		"db_write_errors":   m.stats.DBWriteErrors.Load(),
+		"concurrency":       m.concurrency,
+		"batch_size":        m.batchSize,
 		"batch_interval_ms": m.batchInterval.Milliseconds(),
+		"heap_size":         m.jobHeap.Len(),
+		"job_map_size":      len(m.jobMap),
 	}
 }
-
